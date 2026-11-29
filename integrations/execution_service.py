@@ -84,6 +84,17 @@ def get_execution(approval_id: str) -> dict | None:
 
         return deepcopy(execution) if execution else None
 
+def list_executions() -> list[dict]:
+    """Retrieve all execution records, newest first."""
+
+    with _execution_lock:
+        executions = deepcopy(list(_EXECUTIONS.values()))
+
+    return sorted(
+        executions,
+        key=lambda execution: execution.get("created_at", ""),
+        reverse=True,
+    )
 
 def execute_approved_inventory_adjustment(
     approval_id: str,

@@ -76,6 +76,27 @@ def get_approval(approval_id: str) -> dict | None:
         return deepcopy(approval) if approval else None
 
 
+def list_approvals(status: str | None = None) -> list[dict]:
+    """Return all approvals, optionally filtered by status."""
+
+    allowed_statuses = {"pending", "approved", "rejected"}
+
+    if status is not None and status not in allowed_statuses:
+        raise ValueError("Unsupported approval status")
+
+    with _approval_lock:
+        approvals = [
+            deepcopy(approval)
+            for approval in _APPROVALS.values()
+            if status is None or approval["status"] == status
+        ]
+
+    return sorted(
+        approvals,
+        key=lambda approval: approval["created_at"],
+        reverse=True,
+    )
+
 def decide_approval(
     approval_id: str,
     decision: str,

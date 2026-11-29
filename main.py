@@ -30,6 +30,17 @@ from schemas import (
     ApprovalCreateRequest,
     ApprovalDecisionRequest,
 )
+from fastapi import Query
+from integrations.audit_log import (
+    read_recent_audit_events,
+    read_investigation_notes,
+    record_audit_event,
+)
+from integrations.audit_log import (
+    read_recent_audit_events,
+    read_inventory_execution_history,
+)
+from schemas import InvestigationNoteRequest
 
 configure_logging("commerceops-ai")
 
@@ -122,6 +133,25 @@ def inventory_discrepancies():
     ]
 
 
+@app.get("/inventory/all")
+def all_inventory():
+    try:
+        results = get_inventory_comparison()
+    except RuntimeError as exc:
+        logger.warning("Inventory integration failed: %s", exc)
+        raise HTTPException(
+            status_code=503,
+            detail="Inventory systems are temporarily unavailable.",
+        ) from exc
+    except ValueError as exc:
+        logger.warning("Inventory integration returned invalid data: %s", exc)
+        raise HTTPException(
+            status_code=502,
+            detail="Inventory systems returned invalid data.",
+        ) from exc
+
+    return results
+
 @app.get("/inventory/summary")
 def inventory_summary():
     try:
@@ -209,6 +239,7 @@ def compare_inventory_request(request: InventoryComparisonRequest):
 def ask_ai(request: AIQuestionRequest):
     try:
         answer = ask_commerceops(request.question)
+        
         return {"answer": answer}
 
     except ollama.RequestError as exc:
@@ -249,7 +280,104 @@ def integrations_health():
 def get_application_metrics():
     return metrics.get_metrics("commerceops-ai")
 
+@app.get("/audit/events")
+def get_audit_events(
+    limit: int = Query(default=20, ge=1, le=100),
+):
+    try:
+        events = read_recent_audit_events(limit)
 
+        return {
+            "count": len(events),
+            "events": events,
+        }
+
+    except OSError as exc:
+        logger.exception("Unable to read audit log.")
+
+        raise HTTPException(
+            status_code=503,
+            detail="Audit log is temporarily unavailable.",
+        ) from exc
+
+@app.post("/inventory/{sku}/investigation-notes", status_code=201)
+def add_investigation_note(
+    sku: str,
+    request: InvestigationNoteRequest,
+):
+    note = request.note.strip()
+    created_by = request.created_by.strip()
+
+    if not sku.strip():
+        raise HTTPException(
+            status_code=400,
+            detail="SKU is required.",
+        )
+
+    if not note:
+        raise HTTPException(
+            status_code=422,
+            detail="Investigation note cannot be empty.",
+        )
+
+    if not created_by:
+        raise HTTPException(
+            status_code=422,
+            detail="Created by cannot be empty.",
+        )
+
+    try:
+        record_audit_event(
+            "inventory_investigation_note_added",
+            {
+                "sku": sku,
+                "product_name": None,
+                "note": note,
+                "created_by": created_by,
+            },
+        )
+
+        return {
+            "message": "Investigation note saved.",
+            "sku": sku,
+            "note": note,
+            "created_by": created_by,
+        }
+
+    except OSError as exc:
+        logger.exception(
+            "Failed to save investigation note.",
+            extra={"sku": sku},
+        )
+
+        raise HTTPException(
+            status_code=503,
+            detail="Investigation note could not be saved.",
+        ) from exc
+
+
+@app.get("/inventory/{sku}/investigation-notes")
+def get_investigation_notes(sku: str):
+    try:
+        notes = read_investigation_notes(sku)
+
+        return {
+            "sku": sku,
+            "count": len(notes),
+            "notes": notes,
+        }
+
+    except OSError as exc:
+        logger.exception(
+            "Failed to retrieve investigation notes.",
+            extra={"sku": sku},
+        )
+
+        raise HTTPException(
+            status_code=503,
+            detail="Investigation notes are temporarily unavailable.",
+        ) from exc
+    
 @app.post("/approvals", status_code=201)
 def create_approval(request: ApprovalCreateRequest):
     try:
@@ -274,6 +402,16 @@ def create_approval(request: ApprovalCreateRequest):
             detail="Approval could not be recorded because audit storage is unavailable.",
         ) from exc
 
+@app.get("/executions")
+def list_inventory_executions():
+    """Retrieve execution history from the audit log."""
+
+    executions = read_inventory_execution_history()
+
+    return {
+        "count": len(executions),
+        "executions": executions,
+    }
 
 @app.get("/approvals/{approval_id}")
 def get_approval(approval_id: str):
@@ -287,6 +425,21 @@ def get_approval(approval_id: str):
 
     return approval
 
+
+@app.get("/approvals")
+def list_approvals(status: str | None = None):
+    """List approvals, optionally filtered by status."""
+
+    try:
+        return {
+            "count": len(approvals := approval_service.list_approvals(status)),
+            "approvals": approvals,
+        }
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=400,
+            detail=str(exc),
+        ) from exc
 
 @app.post("/approvals/{approval_id}/decision")
 def decide_approval(

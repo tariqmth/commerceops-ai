@@ -42,3 +42,14 @@ class ApprovalDecisionRequest(BaseModel):
     decided_by: str = Field(min_length=1)
     role: str = Field(min_length=1)
     comment: str = ""
+
+class InvestigationNoteRequest(BaseModel):
+    note: str = Field(
+        min_length=1,
+        max_length=2000,
+    )
+    created_by: str = Field(
+        default="operations_user",
+        min_length=1,
+        max_length=100,
+    )

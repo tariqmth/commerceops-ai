@@ -94,3 +94,63 @@ def test_summary_endpoint_handles_invalid_upstream_data(monkeypatch):
         "Inventory systems returned invalid data."
     )
     assert "Internal validation details" not in response.text
+
+
+def test_all_inventory_endpoint_returns_matched_and_discrepant_products(
+    monkeypatch,
+):
+    monkeypatch.setattr(
+        main,
+        "get_inventory_comparison",
+        lambda: SAMPLE_INVENTORY,
+    )
+
+    response = client.get("/inventory/all")
+
+    assert response.status_code == 200
+
+    data = response.json()
+
+    assert len(data) == 3
+    assert {item["sku"] for item in data} == {
+        "SKU-101",
+        "SKU-102",
+        "SKU-103",
+    }
+
+    matched = next(
+        item for item in data if item["sku"] == "SKU-102"
+    )
+
+    assert matched["status"] == "matched"
+    assert matched["difference"] == 0
+
+
+def test_all_inventory_endpoint_handles_unavailable_service(monkeypatch):
+    def unavailable():
+        raise RuntimeError("Internal connection details")
+
+    monkeypatch.setattr(main, "get_inventory_comparison", unavailable)
+
+    response = client.get("/inventory/all")
+
+    assert response.status_code == 503
+    assert response.json()["detail"] == (
+        "Inventory systems are temporarily unavailable."
+    )
+    assert "Internal connection details" not in response.text
+
+
+def test_all_inventory_endpoint_handles_invalid_data(monkeypatch):
+    def invalid_data():
+        raise ValueError("Internal validation details")
+
+    monkeypatch.setattr(main, "get_inventory_comparison", invalid_data)
+
+    response = client.get("/inventory/all")
+
+    assert response.status_code == 502
+    assert response.json()["detail"] == (
+        "Inventory systems returned invalid data."
+    )
+    assert "Internal validation details" not in response.text
