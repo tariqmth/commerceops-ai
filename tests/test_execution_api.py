@@ -1,8 +1,12 @@
 
 import pytest
 from fastapi.testclient import TestClient
+from sqlalchemy import delete
+from sqlalchemy.orm import Session
 
 import main
+from database.models import InventoryExecution
+from database.test_connection import test_engine
 from integrations import approval_service, execution_service
 
 
@@ -12,44 +16,29 @@ def client():
 
 
 @pytest.fixture(autouse=True)
-def clear_execution_records():
+def clear_execution_records(monkeypatch):
     """Keep execution records isolated between tests."""
 
-    with execution_service._execution_lock:
-        execution_service._EXECUTIONS.clear()
-
-
-@pytest.fixture
-def approved_adjustment(monkeypatch):
-    """Provide an approved inventory adjustment."""
-
-    approval = {
-        "approval_id": "approval-api-test-001",
-        "status": "approved",
-        "action_type": "inventory_adjustment",
-        "proposed_changes": {
-            "sku": "SKU-101",
-            "target_quantity": 18,
-            "physical_count": 18,
-            "count_reference": "COUNT-2026-001",
-            "reason": "Physical stock reconciliation",
-            "expected_online_quantity": 20,
-            "expected_erp_quantity": 15,
-        },
-    }
+    if test_engine.url.database != "commerceops_test":
+        raise RuntimeError(
+            "Execution API tests must use the commerceops_test database."
+        )
 
     monkeypatch.setattr(
-        approval_service,
-        "get_approval",
-        lambda approval_id: (
-            approval
-            if approval_id == approval["approval_id"]
-            else None
-        ),
+        execution_service,
+        "engine",
+        test_engine,
     )
 
-    return approval
+    with Session(test_engine) as session:
+        with session.begin():
+            session.execute(delete(InventoryExecution))
 
+    yield
+
+    with Session(test_engine) as session:
+        with session.begin():
+            session.execute(delete(InventoryExecution))
 
 def test_execute_endpoint_success(
     client,

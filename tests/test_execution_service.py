@@ -1,50 +1,82 @@
-
 import pytest
 
+from datetime import datetime, timedelta, timezone
+from uuid import UUID
+
+from sqlalchemy import delete
+from sqlalchemy.orm import Session
+
+from database.models import Approval, InventoryExecution
+from database.test_connection import test_engine
 from integrations import execution_service
 
 
+TEST_APPROVAL_ID = "00000000-0000-4000-8000-000000000001"
+
+
 @pytest.fixture(autouse=True)
-def clear_executions():
-    """Keep execution and recovery records isolated between tests."""
+def clear_executions(monkeypatch):
+    """Keep execution and approval records isolated between tests."""
 
-    with execution_service._execution_lock:
-        execution_service._EXECUTIONS.clear()
-        execution_service._RECOVERING.clear()
-
-
-@pytest.fixture
-def approved_adjustment(monkeypatch):
-    """Provide an approved inventory adjustment."""
-
-    approval = {
-        "approval_id": "approval-test-001",
-        "status": "approved",
-        "action_type": "inventory_adjustment",
-        "proposed_changes": {
-            "sku": "SKU-101",
-            "target_quantity": 18,
-            "physical_count": 18,
-            "count_reference": "COUNT-2026-001",
-            "reason": "Physical stock reconciliation",
-            "expected_online_quantity": 20,
-            "expected_erp_quantity": 15,
-        },
-    }
+    if test_engine.url.database != "commerceops_test":
+        raise RuntimeError(
+            "Execution tests must use the commerceops_test database."
+        )
 
     monkeypatch.setattr(
-        execution_service.approval_service,
-        "get_approval",
-        lambda approval_id: (
-            approval
-            if approval_id == approval["approval_id"]
-            else None
-        ),
+        execution_service,
+        "engine",
+        test_engine,
     )
 
-    return approval
+    # Delete executions before approvals because of the foreign key.
+    with Session(test_engine) as session:
+        with session.begin():
+            session.execute(delete(InventoryExecution))
+            session.execute(delete(Approval))
+
+    yield
+
+    # Clean up after each test.
+    with Session(test_engine) as session:
+        with session.begin():
+            session.execute(delete(InventoryExecution))
+            session.execute(delete(Approval))
 
 
+def create_partial_execution(
+    recovery_started_at=None,
+    failure_type="RuntimeError",
+    failure_message="ERP update failed",
+):
+    """Create a partial execution record in the PostgreSQL test database."""
+
+    with Session(test_engine) as session:
+        with session.begin():
+            session.add(
+                InventoryExecution(
+                    approval_id=UUID(TEST_APPROVAL_ID),
+                    status="partial_failure",
+                    sku="SKU-101",
+                    target_quantity=18,
+                    updated_services=["online_store"],
+                    verification_passed=False,
+                    created_at=datetime.now(timezone.utc),
+                    completed_at=None,
+                    failure_type=failure_type,
+                    failure_message=failure_message,
+                    observed_quantities={
+                        "online_store": 18,
+                        "erp": 15,
+                    },
+                    reconciliation_error=None,
+                    recovery_attempts=0,
+                    recovered_at=None,
+                    last_recovery_error=None,
+                    recovery_started_at=recovery_started_at,
+                )
+            )
+            
 def test_successful_inventory_execution(
     monkeypatch,
     approved_adjustment,
@@ -114,7 +146,7 @@ def test_successful_inventory_execution(
     )
 
     result = execution_service.execute_approved_inventory_adjustment(
-        "approval-test-001"
+        "00000000-0000-4000-8000-000000000001"
     )
 
     assert result["status"] == "completed"
@@ -193,7 +225,7 @@ def test_new_execution_has_default_recovery_metadata(
     )
 
     result = execution_service.execute_approved_inventory_adjustment(
-        "approval-test-001"
+        "00000000-0000-4000-8000-000000000001"
     )
 
     assert result["status"] == "completed"
@@ -210,7 +242,7 @@ def test_pending_approval_cannot_execute(
 
     with pytest.raises(ValueError, match="must be approved"):
         execution_service.execute_approved_inventory_adjustment(
-            "approval-test-001"
+            "00000000-0000-4000-8000-000000000001"
         )
 
 
@@ -222,7 +254,7 @@ def test_rejected_approval_cannot_execute(
 
     with pytest.raises(ValueError, match="must be approved"):
         execution_service.execute_approved_inventory_adjustment(
-            "approval-test-001"
+            "00000000-0000-4000-8000-000000000001"
         )
 
 
@@ -234,7 +266,7 @@ def test_non_inventory_action_cannot_execute(
 
     with pytest.raises(ValueError, match="Only inventory adjustments"):
         execution_service.execute_approved_inventory_adjustment(
-            "approval-test-001"
+            "00000000-0000-4000-8000-000000000001"
         )
 
 
@@ -279,10 +311,10 @@ def test_changed_online_inventory_blocks_execution(
 
     with pytest.raises(RuntimeError, match="execution failed"):
         execution_service.execute_approved_inventory_adjustment(
-            "approval-test-001"
+            "00000000-0000-4000-8000-000000000001"
         )
 
-    execution = execution_service.get_execution("approval-test-001")
+    execution = execution_service.get_execution("00000000-0000-4000-8000-000000000001")
 
     assert execution["status"] == "failed"
     assert execution["updated_services"] == []
@@ -347,12 +379,12 @@ def test_duplicate_execution_is_rejected(
     )
 
     execution_service.execute_approved_inventory_adjustment(
-        "approval-test-001"
+        "00000000-0000-4000-8000-000000000001"
     )
 
     with pytest.raises(ValueError, match="already exists"):
         execution_service.execute_approved_inventory_adjustment(
-            "approval-test-001"
+            "00000000-0000-4000-8000-000000000001"
         )
 
 
@@ -416,10 +448,10 @@ def test_erp_failure_records_partial_failure(
 
     with pytest.raises(RuntimeError, match="execution failed"):
         execution_service.execute_approved_inventory_adjustment(
-            "approval-test-001"
+            "00000000-0000-4000-8000-000000000001"
         )
 
-    execution = execution_service.get_execution("approval-test-001")
+    execution = execution_service.get_execution("00000000-0000-4000-8000-000000000001")
 
     assert execution["status"] == "partial_failure"
     assert execution["updated_services"] == ["online_store"]
@@ -483,10 +515,10 @@ def test_online_store_failure_records_failed_execution(
 
     with pytest.raises(RuntimeError, match="execution failed"):
         execution_service.execute_approved_inventory_adjustment(
-            "approval-test-001"
+            "00000000-0000-4000-8000-000000000001"
         )
 
-    execution = execution_service.get_execution("approval-test-001")
+    execution = execution_service.get_execution("00000000-0000-4000-8000-000000000001")
 
     assert execution["status"] == "failed"
     assert execution["updated_services"] == []
@@ -578,10 +610,10 @@ def test_final_verification_failure_records_partial_failure(
 
     with pytest.raises(RuntimeError, match="execution failed"):
         execution_service.execute_approved_inventory_adjustment(
-            "approval-test-001"
+            "00000000-0000-4000-8000-000000000001"
         )
 
-    execution = execution_service.get_execution("approval-test-001")
+    execution = execution_service.get_execution("00000000-0000-4000-8000-000000000001")
 
     assert execution["status"] == "verification_failed"
     assert execution["verification_passed"] is False
@@ -605,10 +637,10 @@ def test_initial_audit_failure_prevents_execution(
 
     with pytest.raises(OSError, match="audit storage failure"):
         execution_service.execute_approved_inventory_adjustment(
-            "approval-test-001"
+            "00000000-0000-4000-8000-000000000001"
         )
 
-    assert execution_service.get_execution("approval-test-001") is None
+    assert execution_service.get_execution("00000000-0000-4000-8000-000000000001") is None
 
 
 def test_invalid_physical_count_prevents_execution(
@@ -630,10 +662,10 @@ def test_invalid_physical_count_prevents_execution(
         match="Target quantity must match the physical count",
     ):
         execution_service.execute_approved_inventory_adjustment(
-            "approval-test-001"
+            "00000000-0000-4000-8000-000000000001"
         )
 
-    assert execution_service.get_execution("approval-test-001") is None
+    assert execution_service.get_execution("00000000-0000-4000-8000-000000000001") is None
 
 
 @pytest.mark.parametrize("missing_system", ["online", "erp"])
@@ -686,10 +718,10 @@ def test_missing_sku_prevents_execution(
 
     with pytest.raises(RuntimeError, match="execution failed"):
         execution_service.execute_approved_inventory_adjustment(
-            "approval-test-001"
+            "00000000-0000-4000-8000-000000000001"
         )
 
-    execution = execution_service.get_execution("approval-test-001")
+    execution = execution_service.get_execution("00000000-0000-4000-8000-000000000001")
 
     assert execution["status"] == "failed"
     assert execution["updated_services"] == []
@@ -759,10 +791,10 @@ def test_online_update_succeeds_but_response_is_lost(
 
     with pytest.raises(RuntimeError, match="execution failed"):
         execution_service.execute_approved_inventory_adjustment(
-            "approval-test-001"
+            "00000000-0000-4000-8000-000000000001"
         )
 
-    execution = execution_service.get_execution("approval-test-001")
+    execution = execution_service.get_execution("00000000-0000-4000-8000-000000000001")
 
     # Reconciliation should discover that Online Store actually changed.
     assert execution["status"] == "partial_failure"
@@ -836,7 +868,7 @@ def test_erp_update_succeeds_but_response_is_lost(
     )
 
     result = execution_service.execute_approved_inventory_adjustment(
-        "approval-test-001"
+        "00000000-0000-4000-8000-000000000001"
     )
 
     assert result["status"] == "reconciled"
@@ -873,24 +905,7 @@ def test_recovery_updates_only_the_outstanding_system(
     }
 
     # Simulate an earlier partial execution.
-    execution = {
-        "approval_id": "approval-test-001",
-        "status": "partial_failure",
-        "sku": "SKU-101",
-        "target_quantity": 18,
-        "updated_services": ["online_store"],
-        "verification_passed": False,
-        "observed_quantities": {
-            "online_store": 18,
-            "erp": 15,
-        },
-        "failure_type": "RuntimeError",
-        "failure_message": "ERP update failed",
-        "completed_at": None,
-    }
-
-    with execution_service._execution_lock:
-        execution_service._EXECUTIONS["approval-test-001"] = execution
+    create_partial_execution()
 
     monkeypatch.setattr(
         execution_service,
@@ -937,7 +952,7 @@ def test_recovery_updates_only_the_outstanding_system(
     )
 
     result = execution_service.recover_partial_inventory_execution(
-        "approval-test-001"
+        "00000000-0000-4000-8000-000000000001"
     )
 
     assert result["status"] == "recovered"
@@ -968,24 +983,7 @@ def test_recovery_stops_when_a_system_has_an_unexpected_quantity(
         }
     }
 
-    execution = {
-        "approval_id": "approval-test-001",
-        "status": "partial_failure",
-        "sku": "SKU-101",
-        "target_quantity": 18,
-        "updated_services": ["online_store"],
-        "verification_passed": False,
-        "observed_quantities": {
-            "online_store": 18,
-            "erp": 15,
-        },
-        "failure_type": "RuntimeError",
-        "failure_message": "ERP update failed",
-        "completed_at": None,
-    }
-
-    with execution_service._execution_lock:
-        execution_service._EXECUTIONS["approval-test-001"] = execution
+    create_partial_execution()
 
     monkeypatch.setattr(
         execution_service,
@@ -1022,10 +1020,10 @@ def test_recovery_stops_when_a_system_has_an_unexpected_quantity(
 
     with pytest.raises(RuntimeError, match="Inventory recovery failed"):
         execution_service.recover_partial_inventory_execution(
-            "approval-test-001"
+            "00000000-0000-4000-8000-000000000001"
         )
 
-    result = execution_service.get_execution("approval-test-001")
+    result = execution_service.get_execution("00000000-0000-4000-8000-000000000001")
 
     assert result["status"] == "partial_failure"
     assert result["verification_passed"] is False
@@ -1060,24 +1058,7 @@ def test_recovery_does_not_repeat_erp_update_when_response_is_lost(
         }
     }
 
-    execution = {
-        "approval_id": "approval-test-001",
-        "status": "partial_failure",
-        "sku": "SKU-101",
-        "target_quantity": 18,
-        "updated_services": ["online_store"],
-        "verification_passed": False,
-        "observed_quantities": {
-            "online_store": 18,
-            "erp": 15,
-        },
-        "failure_type": "TimeoutError",
-        "failure_message": "ERP response timed out",
-        "completed_at": None,
-    }
-
-    with execution_service._execution_lock:
-        execution_service._EXECUTIONS["approval-test-001"] = execution
+    create_partial_execution()
 
     monkeypatch.setattr(
         execution_service,
@@ -1119,14 +1100,14 @@ def test_recovery_does_not_repeat_erp_update_when_response_is_lost(
     # First recovery attempt: ERP updates successfully, but response is lost.
     with pytest.raises(RuntimeError, match="Inventory recovery failed"):
         execution_service.recover_partial_inventory_execution(
-            "approval-test-001"
+            "00000000-0000-4000-8000-000000000001"
         )
 
     assert erp_inventory["SKU-101"]["quantity"] == 18
 
     # Second attempt: recovery discovers ERP is already at the target.
     result = execution_service.recover_partial_inventory_execution(
-        "approval-test-001"
+        "00000000-0000-4000-8000-000000000001"
     )
 
     assert result["status"] == "recovered"
@@ -1143,25 +1124,10 @@ def test_recovery_rejects_concurrent_attempt_for_same_approval(
 ):
     """Only one recovery attempt can run for an approval at a time."""
 
-    execution = {
-        "approval_id": "approval-test-001",
-        "status": "partial_failure",
-        "sku": "SKU-101",
-        "target_quantity": 18,
-        "updated_services": ["online_store"],
-        "verification_passed": False,
-        "observed_quantities": {
-            "online_store": 18,
-            "erp": 15,
-        },
-        "failure_type": "RuntimeError",
-        "failure_message": "ERP update failed",
-        "completed_at": None,
-    }
-
-    with execution_service._execution_lock:
-        execution_service._EXECUTIONS["approval-test-001"] = execution
-        execution_service._RECOVERING.add("approval-test-001")
+    # Simulate a recovery attempt that already holds an active lease.
+    create_partial_execution(
+        recovery_started_at=datetime.now(timezone.utc),
+    )
 
     monkeypatch.setattr(
         execution_service,
@@ -1174,12 +1140,100 @@ def test_recovery_rejects_concurrent_attempt_for_same_approval(
         match="A recovery attempt is already running",
     ):
         execution_service.recover_partial_inventory_execution(
-            "approval-test-001"
+            TEST_APPROVAL_ID
         )
 
-    # The existing recovery attempt must remain untouched.
-    assert "approval-test-001" in execution_service._RECOVERING
-
-    result = execution_service.get_execution("approval-test-001")
+    # The existing recovery lease must remain untouched.
+    result = execution_service.get_execution(TEST_APPROVAL_ID)
 
     assert result["status"] == "partial_failure"
+
+    # Verify the lease directly in PostgreSQL.
+    with Session(test_engine) as session:
+        execution = session.get(
+            InventoryExecution,
+            UUID(TEST_APPROVAL_ID),
+        )
+
+        assert execution is not None
+        assert execution.recovery_started_at is not None
+
+    
+def test_recovery_reclaims_expired_lease(
+    monkeypatch,
+    approved_adjustment,
+):
+    """An expired recovery lease can be reclaimed safely."""
+
+    expired_lease = (
+        datetime.now(timezone.utc)
+        - execution_service.RECOVERY_LEASE_DURATION
+        - timedelta(seconds=30)
+    )
+
+    create_partial_execution(
+        recovery_started_at=expired_lease,
+    )
+
+    online_inventory = {
+        "SKU-101": {"quantity": 20}
+    }
+
+    erp_inventory = {
+        "SKU-101": {"quantity": 15}
+    }
+
+    monkeypatch.setattr(
+        execution_service,
+        "fetch_online_inventory",
+        lambda: online_inventory,
+    )
+
+    monkeypatch.setattr(
+        execution_service,
+        "fetch_erp_inventory",
+        lambda: erp_inventory,
+    )
+
+    monkeypatch.setattr(
+        execution_service,
+        "update_online_inventory",
+        lambda sku, quantity: (
+            online_inventory[sku].update({"quantity": quantity})
+            or {
+                "status": "updated",
+                "sku": sku,
+                "new_quantity": quantity,
+            }
+        ),
+    )
+
+    monkeypatch.setattr(
+        execution_service,
+        "update_erp_inventory",
+        lambda sku, quantity: (
+            erp_inventory[sku].update({"quantity": quantity})
+            or {
+                "status": "updated",
+                "sku": sku,
+                "new_quantity": quantity,
+            }
+        ),
+    )
+
+    monkeypatch.setattr(
+        execution_service,
+        "record_audit_event",
+        lambda *args, **kwargs: None,
+    )
+
+    result = execution_service.recover_partial_inventory_execution(
+        TEST_APPROVAL_ID
+    )
+
+    assert result["status"] == "recovered"
+    assert result["verification_passed"] is True
+    assert result["recovery_attempts"] == 1
+
+    assert online_inventory["SKU-101"]["quantity"] == 18
+    assert erp_inventory["SKU-101"]["quantity"] == 18

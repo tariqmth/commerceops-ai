@@ -42,14 +42,44 @@ from integrations.audit_log import (
 )
 from schemas import InvestigationNoteRequest
 
+from contextlib import asynccontextmanager
+
+from database.connection import (
+    check_database_connection,
+    engine,
+)
+
 configure_logging("commerceops-ai")
 
 logger = logging.getLogger(__name__)
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    """Manage PostgreSQL connection lifecycle."""
+
+    logger.info("Checking PostgreSQL database connection...")
+
+    try:
+        if not check_database_connection():
+            raise RuntimeError(
+                "PostgreSQL database connection failed. "
+                "CommerceOps AI cannot start."
+            )
+
+        logger.info("PostgreSQL database connection successful.")
+
+        yield
+
+    finally:
+        logger.info("Disposing PostgreSQL connection pool.")
+        engine.dispose()
+        logger.info("PostgreSQL connection pool disposed.")
 
 app = FastAPI(
     title="CommerceOps AI",
     description="Retail operations and integration assistant",
     version="0.3.0",
+    lifespan=lifespan,
 )
 
 

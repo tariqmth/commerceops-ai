@@ -1,7 +1,13 @@
+# Python
 .venv/
 __pycache__/
 *.py[cod]
-.env
 .pytest_cache/
+
+# Environment variables and secrets
+.env
+.env.*
+!.env.example
+
 # Application audit records
 audit_logs/

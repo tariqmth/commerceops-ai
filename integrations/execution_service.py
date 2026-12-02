@@ -1,10 +1,15 @@
 
-"""Controlled execution of approved CommerceOps inventory adjustments."""
+"""PostgreSQL-backed execution of approved CommerceOps inventory adjustments."""
 
 from copy import deepcopy
-from datetime import datetime, timezone
-from threading import Lock
+from datetime import datetime, timedelta, timezone
+from uuid import UUID, uuid4
+from sqlalchemy import select, update
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import Session
 
+from database.connection import engine
+from database.models import InventoryExecution
 from integrations import approval_service
 from integrations.audit_log import record_audit_event
 from integrations.online_store_client import (
@@ -16,12 +21,50 @@ from integrations.erp_client import (
     update_erp_inventory,
 )
 
-_EXECUTIONS: dict[str, dict] = {}
 
-_execution_lock = Lock()
+RECOVERY_LEASE_DURATION = timedelta(minutes=10)
 
-# Prevent two recovery attempts for the same approval at once.
-_RECOVERING: set[str] = set()
+
+def _parse_approval_id(approval_id: str) -> UUID | None:
+    """Convert an approval ID to UUID."""
+
+    try:
+        return UUID(str(approval_id))
+    except (ValueError, TypeError, AttributeError):
+        return None
+
+
+def _execution_to_dict(execution: InventoryExecution) -> dict:
+    """Convert a database execution into the existing API dictionary format."""
+
+    return {
+        "approval_id": str(execution.approval_id),
+        "status": execution.status,
+        "sku": execution.sku,
+        "target_quantity": execution.target_quantity,
+        "updated_services": deepcopy(execution.updated_services),
+        "verification_passed": execution.verification_passed,
+        "created_at": execution.created_at.isoformat(),
+        "completed_at": (
+            execution.completed_at.isoformat()
+            if execution.completed_at
+            else None
+        ),
+        "failure_type": execution.failure_type,
+        "failure_message": execution.failure_message,
+        "observed_quantities": deepcopy(
+            execution.observed_quantities
+        ),
+        "reconciliation_error": execution.reconciliation_error,
+        "recovery_attempts": execution.recovery_attempts,
+        "recovered_at": (
+            execution.recovered_at.isoformat()
+            if execution.recovered_at
+            else None
+        ),
+        "last_recovery_error": execution.last_recovery_error,
+    }
+
 
 def _validate_proposed_changes(changes: dict) -> dict:
     """Validate an approved inventory adjustment proposal."""
@@ -77,24 +120,68 @@ def _validate_proposed_changes(changes: dict) -> dict:
 
 
 def get_execution(approval_id: str) -> dict | None:
-    """Retrieve the execution record for an approval."""
+    """Retrieve an execution record for an approval."""
 
-    with _execution_lock:
-        execution = _EXECUTIONS.get(approval_id)
+    parsed_id = _parse_approval_id(approval_id)
 
-        return deepcopy(execution) if execution else None
+    if parsed_id is None:
+        return None
+
+    with Session(engine) as session:
+        execution = session.get(InventoryExecution, parsed_id)
+
+        if execution is None:
+            return None
+
+        return _execution_to_dict(execution)
+
 
 def list_executions() -> list[dict]:
     """Retrieve all execution records, newest first."""
 
-    with _execution_lock:
-        executions = deepcopy(list(_EXECUTIONS.values()))
-
-    return sorted(
-        executions,
-        key=lambda execution: execution.get("created_at", ""),
-        reverse=True,
+    statement = select(InventoryExecution).order_by(
+        InventoryExecution.created_at.desc()
     )
+
+    with Session(engine) as session:
+        executions = session.scalars(statement).all()
+
+        return [
+            _execution_to_dict(execution)
+            for execution in executions
+        ]
+
+
+def _save_execution(
+        approval_id: UUID,
+        values: dict,
+        recovery_token: UUID | None = None,
+    ) -> None:
+    """Update an execution record in a short database transaction."""
+
+    with Session(engine) as session:
+        with session.begin():
+            execution = session.scalar(
+                select(InventoryExecution)
+                .where(
+                    InventoryExecution.approval_id == approval_id
+                )
+                .with_for_update()
+            )
+
+            if execution is None:
+                raise ValueError("Execution record not found")
+
+            if recovery_token is not None:
+                if execution.recovery_lease_token != recovery_token:
+                    raise RuntimeError(
+                        "Recovery lease ownership lost. "
+                        "This worker cannot update the execution record."
+                    )
+
+            for field, value in values.items():
+                setattr(execution, field, deepcopy(value))
+
 
 def execute_approved_inventory_adjustment(
     approval_id: str,
@@ -104,67 +191,83 @@ def execute_approved_inventory_adjustment(
     if not isinstance(approval_id, str) or not approval_id.strip():
         raise ValueError("Approval ID cannot be empty")
 
-    with _execution_lock:
-        if approval_id in _EXECUTIONS:
-            raise ValueError(
-                "An execution attempt already exists for this approval"
-            )
+    parsed_id = _parse_approval_id(approval_id)
 
-        approval = approval_service.get_approval(approval_id)
+    if parsed_id is None:
+        raise ValueError("Approval not found")
 
-        if approval is None:
-            raise ValueError("Approval not found")
+    approval = approval_service.get_approval(approval_id)
 
-        if approval["status"] != "approved":
-            raise ValueError("Approval must be approved before execution")
+    if approval is None:
+        raise ValueError("Approval not found")
 
-        if approval["action_type"] != "inventory_adjustment":
-            raise ValueError(
-                "Only inventory adjustments can be executed here"
-            )
+    if approval["status"] != "approved":
+        raise ValueError("Approval must be approved before execution")
 
-        changes = _validate_proposed_changes(
-            approval["proposed_changes"]
+    if approval["action_type"] != "inventory_adjustment":
+        raise ValueError(
+            "Only inventory adjustments can be executed here"
         )
 
-        execution = {
-            "approval_id": approval_id,
-            "status": "in_progress",
-            "sku": changes["sku"],
-            "target_quantity": changes["target_quantity"],
-            "updated_services": [],
-            "verification_passed": False,
-            "created_at": datetime.now(timezone.utc).isoformat(),
-            "completed_at": None,
-            "failure_type": None,
-            "failure_message": None,
-            "observed_quantities": None,
-            "reconciliation_error": None,
-            "recovery_attempts": 0,
-            "recovered_at": None,
-            "last_recovery_error": None,
-        }
+    changes = _validate_proposed_changes(
+        approval["proposed_changes"]
+    )
 
-        # Audit before any inventory changes.
-        record_audit_event(
-            "inventory_execution_started",
-            {
-                "approval_id": approval_id,
-                "sku": changes["sku"],
-                "target_quantity": changes["target_quantity"],
-                "count_reference": changes["count_reference"],
-            },
-        )
+    created_at = datetime.now(timezone.utc)
 
-        _EXECUTIONS[approval_id] = execution
+    execution = InventoryExecution(
+        approval_id=parsed_id,
+        status="in_progress",
+        sku=changes["sku"],
+        target_quantity=changes["target_quantity"],
+        updated_services=[],
+        verification_passed=False,
+        created_at=created_at,
+        completed_at=None,
+        failure_type=None,
+        failure_message=None,
+        observed_quantities=None,
+        reconciliation_error=None,
+        recovery_attempts=0,
+        recovered_at=None,
+        last_recovery_error=None,
+        recovery_started_at=None,
+    )
+
+    # Persist the in-progress record before external side effects.
+    # The primary key prevents duplicate execution attempts.
+    try:
+        with Session(engine) as session:
+            with session.begin():
+                session.add(execution)
+                session.flush()
+
+                record_audit_event(
+                    "inventory_execution_started",
+                    {
+                        "approval_id": approval_id,
+                        "sku": changes["sku"],
+                        "target_quantity": changes["target_quantity"],
+                        "count_reference": changes["count_reference"],
+                    },
+                )
+
+    except IntegrityError as exc:
+        raise ValueError(
+            "An execution attempt already exists for this approval"
+        ) from exc
+
+    except Exception:
+        # An audit failure rolls back the initial database transaction.
+        raise
 
     updated_services = []
     verification_passed = False
 
-    try:
-        sku = changes["sku"]
-        target_quantity = changes["target_quantity"]
+    sku = changes["sku"]
+    target_quantity = changes["target_quantity"]
 
+    try:
         # 1. Fetch both systems before making any changes.
         online_inventory = fetch_online_inventory()
         erp_inventory = fetch_erp_inventory()
@@ -219,6 +322,11 @@ def execute_approved_inventory_adjustment(
 
         updated_services.append("online_store")
 
+        _save_execution(
+            parsed_id,
+            {"updated_services": updated_services},
+        )
+
         # 4. Update the ERP.
         erp_result = update_erp_inventory(
             sku=sku,
@@ -235,6 +343,11 @@ def execute_approved_inventory_adjustment(
             )
 
         updated_services.append("erp")
+
+        _save_execution(
+            parsed_id,
+            {"updated_services": updated_services},
+        )
 
         # 5. Fetch both systems again to verify the final state.
         verified_online = fetch_online_inventory()
@@ -273,17 +386,24 @@ def execute_approved_inventory_adjustment(
             },
         )
 
-        with _execution_lock:
-            execution = _EXECUTIONS[approval_id]
+        completed_at = datetime.now(timezone.utc)
 
-            execution["status"] = "completed"
-            execution["updated_services"] = list(updated_services)
-            execution["verification_passed"] = True
-            execution["completed_at"] = (
-                datetime.now(timezone.utc).isoformat()
-            )
+        _save_execution(
+            parsed_id,
+            {
+                "status": "completed",
+                "updated_services": updated_services,
+                "verification_passed": True,
+                "completed_at": completed_at,
+            },
+        )
 
-            return deepcopy(execution)
+        result = get_execution(approval_id)
+
+        if result is None:
+            raise RuntimeError("Execution record could not be retrieved")
+
+        return result
 
     except Exception as exc:
         # Reconcile actual remote state after an execution error.
@@ -310,8 +430,6 @@ def execute_approved_inventory_adjustment(
                 ),
             }
 
-            # Record an update only when the approved target is
-            # observed and the approved starting quantity differed.
             if (
                 changes["expected_online_quantity"] != target_quantity
                 and observed_quantities["online_store"] == target_quantity
@@ -329,7 +447,6 @@ def execute_approved_inventory_adjustment(
         except Exception as reconciliation_exc:
             reconciliation_error = str(reconciliation_exc)
 
-        # Both systems have independently confirmed the target quantity.
         both_at_target = (
             observed_quantities.get("online_store") == target_quantity
             and observed_quantities.get("erp") == target_quantity
@@ -339,7 +456,6 @@ def execute_approved_inventory_adjustment(
             verification_passed = True
 
             try:
-                # Audit the successful reconciliation before reporting it.
                 record_audit_event(
                     "inventory_execution_reconciled",
                     {
@@ -360,28 +476,33 @@ def execute_approved_inventory_adjustment(
                     "but reconciliation audit recording failed: "
                     f"{audit_exc}"
                 )
-
                 failure_status = "audit_failure"
 
             else:
-                with _execution_lock:
-                    execution = _EXECUTIONS[approval_id]
+                _save_execution(
+                    parsed_id,
+                    {
+                        "status": "reconciled",
+                        "updated_services": updated_services,
+                        "verification_passed": True,
+                        "observed_quantities": observed_quantities,
+                        "reconciliation_error": None,
+                        "failure_type": type(exc).__name__,
+                        "failure_message": str(exc),
+                        "completed_at": datetime.now(timezone.utc),
+                    },
+                )
 
-                    execution["status"] = "reconciled"
-                    execution["updated_services"] = list(updated_services)
-                    execution["verification_passed"] = True
-                    execution["observed_quantities"] = observed_quantities
-                    execution["reconciliation_error"] = None
-                    execution["failure_type"] = type(exc).__name__
-                    execution["failure_message"] = str(exc)
-                    execution["completed_at"] = (
-                        datetime.now(timezone.utc).isoformat()
+                result = get_execution(approval_id)
+
+                if result is None:
+                    raise RuntimeError(
+                        "Execution record could not be retrieved"
                     )
 
-                    return deepcopy(execution)
+                return result
 
         else:
-            # Classify the failure using confirmed remote state.
             if len(updated_services) == 0:
                 failure_status = "failed"
             elif len(updated_services) == 1:
@@ -391,15 +512,18 @@ def execute_approved_inventory_adjustment(
             else:
                 failure_status = "audit_failure"
 
-        with _execution_lock:
-            execution = _EXECUTIONS[approval_id]
-            execution["status"] = failure_status
-            execution["updated_services"] = list(updated_services)
-            execution["verification_passed"] = verification_passed
-            execution["failure_type"] = type(exc).__name__
-            execution["failure_message"] = str(exc)
-            execution["observed_quantities"] = observed_quantities
-            execution["reconciliation_error"] = reconciliation_error
+        _save_execution(
+            parsed_id,
+            {
+                "status": failure_status,
+                "updated_services": updated_services,
+                "verification_passed": verification_passed,
+                "failure_type": type(exc).__name__,
+                "failure_message": str(exc),
+                "observed_quantities": observed_quantities,
+                "reconciliation_error": reconciliation_error,
+            },
+        )
 
         try:
             record_audit_event(
@@ -416,7 +540,6 @@ def execute_approved_inventory_adjustment(
                 },
             )
         except Exception:
-            # Preserve the original execution failure.
             pass
 
         raise RuntimeError(
@@ -432,25 +555,63 @@ def recover_partial_inventory_execution(approval_id: str) -> dict:
     if not isinstance(approval_id, str) or not approval_id.strip():
         raise ValueError("Approval ID cannot be empty")
 
-    # Reserve this recovery attempt and take a safe snapshot.
-    with _execution_lock:
-        execution = _EXECUTIONS.get(approval_id)
+    parsed_id = _parse_approval_id(approval_id)
 
-        if execution is None:
-            raise ValueError("Execution record not found")
+    if parsed_id is None:
+        raise ValueError("Execution record not found")
 
-        if execution["status"] != "partial_failure":
-            raise ValueError(
-                "Only partial failures can be recovered"
+    now = datetime.now(timezone.utc)
+    lease_expiry = now - RECOVERY_LEASE_DURATION
+    recovery_token = uuid4()
+    
+    # Atomically claim the recovery lease.
+    # Only one worker can change recovery_started_at from NULL or stale.
+    with Session(engine) as session:
+        with session.begin():
+            claim_statement = (
+                update(InventoryExecution)
+                .where(
+                    InventoryExecution.approval_id == parsed_id,
+                    InventoryExecution.status == "partial_failure",
+                    (
+                        InventoryExecution.recovery_started_at.is_(None)
+                        | (
+                            InventoryExecution.recovery_started_at
+                            < lease_expiry
+                        )
+                    ),
+                )
+               .values(
+                    recovery_started_at=now,
+                    recovery_lease_token=recovery_token,
+                )
+                .returning(InventoryExecution.approval_id)
             )
 
-        if approval_id in _RECOVERING:
-            raise ValueError(
-                "A recovery attempt is already running"
-            )
+            claimed_id = session.scalar(claim_statement)
 
-        _RECOVERING.add(approval_id)
-        execution_snapshot = deepcopy(execution)
+            if claimed_id is None:
+                execution = session.get(
+                    InventoryExecution,
+                    parsed_id,
+                )
+
+                if execution is None:
+                    raise ValueError("Execution record not found")
+
+                if execution.status != "partial_failure":
+                    raise ValueError(
+                        "Only partial failures can be recovered"
+                    )
+
+                raise ValueError(
+                    "A recovery attempt is already running"
+                )
+
+    execution_snapshot = get_execution(approval_id)
+
+    if execution_snapshot is None:
+        raise ValueError("Execution record not found")
 
     attempt_number = execution_snapshot.get(
         "recovery_attempts", 0
@@ -494,7 +655,6 @@ def recover_partial_inventory_execution(approval_id: str) -> dict:
                 "Execution record does not match the approved proposal"
             )
 
-        # 2. Audit the start before contacting either inventory system.
         record_audit_event(
             "inventory_recovery_started",
             {
@@ -506,7 +666,7 @@ def recover_partial_inventory_execution(approval_id: str) -> dict:
             },
         )
 
-        # 3. Fetch both systems before making any changes.
+        # 2. Fetch both systems before making any changes.
         online_inventory = fetch_online_inventory()
         erp_inventory = fetch_erp_inventory()
 
@@ -529,7 +689,7 @@ def recover_partial_inventory_execution(approval_id: str) -> dict:
             "erp": erp_quantity,
         }
 
-        # 4. Only approved original or target quantities are safe.
+        # 3. Only approved original or target quantities are safe.
         expected_online = changes["expected_online_quantity"]
         expected_erp = changes["expected_erp_quantity"]
 
@@ -558,7 +718,7 @@ def recover_partial_inventory_execution(approval_id: str) -> dict:
             },
         )
 
-        # 5. Update only systems still at their approved original quantity.
+        # 4. Update only systems still at their approved original quantity.
         if online_quantity == expected_online and (
             expected_online != target_quantity
         ):
@@ -593,7 +753,7 @@ def recover_partial_inventory_execution(approval_id: str) -> dict:
                     "ERP recovery update could not be verified"
                 )
 
-        # 6. Fetch both systems again and independently verify.
+        # 5. Fetch both systems again and independently verify.
         verified_online = fetch_online_inventory()
         verified_erp = fetch_erp_inventory()
 
@@ -619,14 +779,13 @@ def recover_partial_inventory_execution(approval_id: str) -> dict:
                 "both systems have not reached the approved target"
             )
 
-        # Record systems confirmed at the approved target.
         if "online_store" not in updated_services:
             updated_services.append("online_store")
 
         if "erp" not in updated_services:
             updated_services.append("erp")
 
-        # 7. Audit success before marking the execution recovered.
+        # 6. Audit success before marking the execution recovered.
         record_audit_event(
             "inventory_recovery_completed",
             {
@@ -640,21 +799,30 @@ def recover_partial_inventory_execution(approval_id: str) -> dict:
             },
         )
 
-        # 8. Save the recovered execution record.
-        with _execution_lock:
-            execution = _EXECUTIONS[approval_id]
+        # 7. Persist successful recovery and release the lease.
+        _save_execution(
+            parsed_id,
+            {
+                "status": "recovered",
+                "updated_services": updated_services,
+                "verification_passed": True,
+                "observed_quantities": observed_quantities,
+                "recovery_attempts": attempt_number,
+                "recovered_at": datetime.now(timezone.utc),
+                "last_recovery_error": None,
+                "reconciliation_error": None,
+                "recovery_started_at": None,
+                "recovery_lease_token": None,
+            },
+            recovery_token=recovery_token,
+        )
 
-            execution["status"] = "recovered"
-            execution["updated_services"] = list(updated_services)
-            execution["verification_passed"] = True
-            execution["observed_quantities"] = observed_quantities
-            execution["recovery_attempts"] = attempt_number
-            execution["recovered_at"] = (
-                datetime.now(timezone.utc).isoformat()
-            )
-            execution["last_recovery_error"] = None
+        result = get_execution(approval_id)
 
-            return deepcopy(execution)
+        if result is None:
+            raise RuntimeError("Execution record could not be retrieved")
+
+        return result
 
     except Exception as exc:
         # Reconcile remote state even when an update response is lost.
@@ -701,18 +869,22 @@ def recover_partial_inventory_execution(approval_id: str) -> dict:
         except Exception as reconciliation_exc:
             reconciliation_error = str(reconciliation_exc)
 
-        # Keep the record recoverable. A later attempt will re-check
-        # both actual quantities before making any further updates.
-        with _execution_lock:
-            execution = _EXECUTIONS[approval_id]
-
-            execution["status"] = "partial_failure"
-            execution["updated_services"] = list(updated_services)
-            execution["verification_passed"] = False
-            execution["observed_quantities"] = observed_quantities
-            execution["recovery_attempts"] = attempt_number
-            execution["last_recovery_error"] = str(exc)
-            execution["reconciliation_error"] = reconciliation_error
+        # Keep the record recoverable and release the lease.
+        _save_execution(
+            parsed_id,
+            {
+                "status": "partial_failure",
+                "updated_services": updated_services,
+                "verification_passed": False,
+                "observed_quantities": observed_quantities,
+                "recovery_attempts": attempt_number,
+                "last_recovery_error": str(exc),
+                "reconciliation_error": reconciliation_error,
+                "recovery_started_at": None,
+                "recovery_lease_token": None,
+            },
+            recovery_token=recovery_token,
+        )
 
         try:
             record_audit_event(
@@ -728,14 +900,9 @@ def recover_partial_inventory_execution(approval_id: str) -> dict:
                 },
             )
         except Exception:
-            # Preserve the original recovery failure.
             pass
 
         raise RuntimeError(
             "Inventory recovery failed. "
             "Inspect the execution record before retrying."
         ) from exc
-
-    finally:
-        with _execution_lock:
-            _RECOVERING.discard(approval_id)

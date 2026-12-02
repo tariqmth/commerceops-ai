@@ -2,17 +2,40 @@
 from concurrent.futures import ThreadPoolExecutor
 
 import pytest
+from sqlalchemy import delete
+from sqlalchemy.orm import Session
 
+from database.models import Approval
+from database.test_connection import test_engine
 from integrations import approval_service
 
 
 @pytest.fixture(autouse=True)
-def clear_approvals():
-    """Keep approval data isolated between tests."""
+def clear_approvals(monkeypatch):
+    """Run approval tests exclusively against the test database."""
 
-    with approval_service._approval_lock:
-        approval_service._APPROVALS.clear()
+    if test_engine.url.database != "commerceops_test":
+        raise RuntimeError(
+            "Approval tests must use the commerceops_test database."
+        )
 
+    monkeypatch.setattr(
+        approval_service,
+        "engine",
+        test_engine,
+    )
+
+    # Clean before each test.
+    with Session(test_engine) as session:
+        with session.begin():
+            session.execute(delete(Approval))
+
+    yield
+
+    # Clean after each test.
+    with Session(test_engine) as session:
+        with session.begin():
+            session.execute(delete(Approval))
 
 def disable_audit(monkeypatch):
     """Disable audit writes for tests that don't inspect audit events."""
@@ -372,8 +395,7 @@ def test_create_approval_rolls_back_when_audit_fails(monkeypatch):
             },
         )
 
-    with approval_service._approval_lock:
-        assert len(approval_service._APPROVALS) == 0
+    assert approval_service.list_approvals() == []
 
 
 def test_decision_is_not_saved_when_audit_fails(monkeypatch):
